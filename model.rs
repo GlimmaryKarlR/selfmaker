@@ -1,5 +1,4 @@
-export function generateStandaloneRustModel(): string {
-  return `#![forbid(unsafe_code)]
+#![forbid(unsafe_code)]
 //! SelfMaker — Self-Assembling Quantum Transformer Build File (model.rs)
 //!
 //! Zero-dependency pure Rust implementation combining:
@@ -777,6 +776,4 @@ fn main() {
         }
         Err(e) => eprintln!("Initialization aborted: {}", e),
     }
-}
-`;
 }

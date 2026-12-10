@@ -5,7 +5,6 @@ import { createServer as createViteServer } from 'vite';
 import { DEFAULT_PASSKEY, GAMMA, quantumHashDetailed } from './src/core/quantumHasher.ts';
 import { fromRiemannZero, R_INFINITY, substantiate } from './src/core/quantumTransformer.ts';
 import { getZerosSlice, loadRiemannZeros } from './src/core/riemannZeros.ts';
-import { generateStandaloneRustModel } from './src/core/rustBuildGenerator.ts';
 import { compileTokensAndAttention } from './src/core/tokenizer.ts';
 
 const PORT = 3000;
@@ -26,8 +25,16 @@ async function startServer() {
     });
   });
 
+  const modelPath = path.resolve(process.cwd(), 'model.rs');
+  const readModelSource = () =>
+    fs.existsSync(modelPath) ? fs.readFileSync(modelPath, 'utf8') : '';
+
   app.get('/api/download/model.rs', (_req, res) => {
-    const rustSource = generateStandaloneRustModel();
+    const rustSource = readModelSource();
+    if (!rustSource) {
+      res.status(404).send('model.rs not found');
+      return;
+    }
     res.setHeader('Content-Type', 'text/x-rust; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="model.rs"');
     res.send(rustSource);
@@ -100,7 +107,7 @@ async function startServer() {
       const binaryPayload =
         typeof body.binaryPayload === 'string'
           ? body.binaryPayload
-          : generateStandaloneRustModel();
+          : readModelSource();
       const passkey =
         typeof body.passkey === 'string' && body.passkey.length > 0
           ? body.passkey
