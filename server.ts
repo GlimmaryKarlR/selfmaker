@@ -5,6 +5,8 @@ import { createServer as createViteServer } from 'vite';
 import { DEFAULT_PASSKEY, GAMMA, quantumHashDetailed } from './src/core/quantumHasher.ts';
 import { fromRiemannZero, R_INFINITY, substantiate } from './src/core/quantumTransformer.ts';
 import { getZerosSlice, loadRiemannZeros } from './src/core/riemannZeros.ts';
+import { generateStandaloneRustModel } from './src/core/rustBuildGenerator.ts';
+import { compileTokensAndAttention } from './src/core/tokenizer.ts';
 
 const PORT = 3000;
 const HOST = '0.0.0.0';
@@ -13,7 +15,6 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
-  // Pre-warm Riemann zeros CSV cache
   const allZeros = loadRiemannZeros();
 
   app.get('/api/health', (_req, res) => {
@@ -23,6 +24,13 @@ async function startServer() {
       canonicalGammaCount: GAMMA.length,
       rInfinity: R_INFINITY,
     });
+  });
+
+  app.get('/api/download/model.rs', (_req, res) => {
+    const rustSource = generateStandaloneRustModel();
+    res.setHeader('Content-Type', 'text/x-rust; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="model.rs"');
+    res.send(rustSource);
   });
 
   app.get('/api/zeros', (req, res) => {
@@ -46,19 +54,39 @@ async function startServer() {
     res.json(point);
   });
 
+  app.post('/api/compile-tokens', (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const input =
+        typeof body.rawInput === 'string' || Array.isArray(body.rawInput)
+          ? body.rawInput
+          : [0.12, -0.45, 0.88, 1.02, -0.33, 0.67];
+      const result = compileTokensAndAttention(input);
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Token compilation failed';
+      res.status(400).json({ error: message });
+    }
+  });
+
   app.post('/api/substantiate', (req, res) => {
     try {
       const body = req.body ?? {};
-      const rawStreamInput = Array.isArray(body.rawStream)
-        ? body.rawStream
-        : [0.12, -0.45, 0.88, 1.02, -0.33, 0.67];
-      const rawStream = rawStreamInput
-        .map((n: unknown) => Number(n))
-        .filter((n: number) => Number.isFinite(n));
-
-      if (rawStream.length === 0) {
-        res.status(400).json({ error: 'rawStream must contain at least one finite number.' });
-        return;
+      let rawInput: number[] | string;
+      if (typeof body.rawInput === 'string' && body.rawInput.trim().length > 0) {
+        rawInput = body.rawInput;
+      } else {
+        const rawStreamInput = Array.isArray(body.rawStream)
+          ? body.rawStream
+          : [0.12, -0.45, 0.88, 1.02, -0.33, 0.67];
+        const parsed = rawStreamInput
+          .map((n: unknown) => Number(n))
+          .filter((n: number) => Number.isFinite(n));
+        if (parsed.length === 0) {
+          res.status(400).json({ error: 'rawStream must contain at least one finite number.' });
+          return;
+        }
+        rawInput = parsed;
       }
 
       const zeroMode = body.zeroSource === 'csv' ? 'csv' : 'canonical';
@@ -72,13 +100,13 @@ async function startServer() {
       const binaryPayload =
         typeof body.binaryPayload === 'string'
           ? body.binaryPayload
-          : 'selfmaker_runtime_image';
+          : generateStandaloneRustModel();
       const passkey =
         typeof body.passkey === 'string' && body.passkey.length > 0
           ? body.passkey
           : DEFAULT_PASSKEY;
 
-      const model = substantiate(binaryPayload, rawStream, zeros, passkey);
+      const model = substantiate(binaryPayload, rawInput, zeros, passkey);
       res.json(model);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Substantiation failed';

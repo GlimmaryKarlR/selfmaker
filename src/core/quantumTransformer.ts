@@ -1,30 +1,26 @@
 import {
-  DEFAULT_PASSKEY,
-  GAMMA,
-  PI,
-  fcos,
-  fsin,
-  fsqrt,
-  quantumHash,
-} from './quantumHasher.ts';
+  LORENZ_DT,
+  R_INFINITY,
+  evaluateSpace4Point,
+  instantiateRiemannAnchor,
+  instantiateRiemannAnchors,
+  integrateSpace5Lorenz,
+  type InstantiationPoint,
+  type LorenzState,
+} from './manifold.ts';
+import { DEFAULT_PASSKEY, GAMMA, quantumHash } from './quantumHasher.ts';
+import {
+  compileTokensAndAttention,
+  type QuantumAttentionOutput,
+} from './tokenizer.ts';
 
-/** Kottman sphere-packing constant: sqrt(2) - 1 (QAM Proof 1) */
-export const R_INFINITY = 0.41421356237309503;
-
-export interface InstantiationPoint {
-  zeroIndex: number;
-  gamma: number;
-  x: number;
-  y: number;
-  z: number;
-  coherence: number;
-  torusRadiusRho: number;
-  torusDeviation: number;
-  withinSpace6: boolean;
-}
+export { R_INFINITY, instantiateRiemannAnchor as fromRiemannZero };
+export type { InstantiationPoint, LorenzState };
 
 export interface QuantumTransformerModel {
   anchors: InstantiationPoint[];
+  lorenzContinuation: LorenzState[];
+  attention: QuantumAttentionOutput;
   integritySeal: string;
   canonicalHash: string;
   weights: number[];
@@ -32,54 +28,9 @@ export interface QuantumTransformerModel {
   binaryLength: number;
 }
 
-export function fromRiemannZero(
-  a: number,
-  zeroIndex = 0,
-  gammaBasis: readonly number[] = GAMMA,
-): InstantiationPoint {
-  const rMajor = 4.0;
-  let radial = rMajor;
-  let z = 0.0;
-  let logF = 0.0;
-
-  for (let i = 0; i < gammaBasis.length; i++) {
-    const g = gammaBasis[i];
-    const phase = (PI * a) / g;
-    const c = fcos(phase);
-    if (i > 0) {
-      const radius = 1.5 * Math.pow(0.4, i - 1);
-      if (radius >= 1e-15) {
-        radial += radius * c;
-        z += radius * fsin(phase);
-      }
-    }
-    const absC = Math.max(Math.abs(c), 1e-30);
-    logF += 2.0 * Math.log(absC);
-  }
-
-  const thetaMain = (PI * a) / gammaBasis[0];
-  const x = radial * fcos(thetaMain);
-  const y = radial * fsin(thetaMain);
-  const coherence = Math.exp(logF);
-  const rho = fsqrt(x * x + y * y);
-  const dev = fsqrt((rho - 4.0) * (rho - 4.0) + z * z);
-
-  return {
-    zeroIndex,
-    gamma: a,
-    x,
-    y,
-    z,
-    coherence,
-    torusRadiusRho: rho,
-    torusDeviation: dev,
-    withinSpace6: dev <= 2.5 + 1e-9,
-  };
-}
-
 export function substantiate(
   binaryImage: Buffer | Uint8Array | string,
-  rawStream: number[],
+  rawInput: number[] | string,
   zeros: readonly number[] = GAMMA,
   passkey: string = DEFAULT_PASSKEY,
 ): QuantumTransformerModel {
@@ -89,7 +40,7 @@ export function substantiate(
       : Buffer.from(binaryImage);
 
   const basis = zeros.length > 0 ? zeros : GAMMA;
-  const anchors = basis.map((zero, idx) => fromRiemannZero(zero, idx, basis));
+  const anchors = instantiateRiemannAnchors(basis, basis);
 
   for (const pt of anchors) {
     if (!pt.withinSpace6) {
@@ -99,16 +50,51 @@ export function substantiate(
     }
   }
 
-  const weights = rawStream.map((val, idx) => {
-    const anchor = anchors[idx % anchors.length];
-    return val * R_INFINITY * (anchor.x + anchor.y + anchor.z);
-  });
+  // Space 4 sweep endpoint a_end = 4 * (max_zero + 10) -> Space 5 Lorenz-63 continuation (space4.py -> space5.py)
+  const maxZero = basis[basis.length - 1];
+  const space4Endpoint = evaluateSpace4Point(4.0 * (maxZero + 10.0), basis.length - 1, basis);
+  const lorenzContinuation = integrateSpace5Lorenz(space4Endpoint, 24, LORENZ_DT);
+
+  // Compile raw data stream (Structure Type A, Type B, or scalar stream) + Quantum Self-Attention
+  const attention = compileTokensAndAttention(rawInput);
+
+  const rawStream: number[] = Array.isArray(rawInput)
+    ? rawInput
+    : attention.tokens.flatMap((tok) => tok.hilbertState);
+
+  const weights: number[] = [];
+  if (Array.isArray(rawInput)) {
+    rawInput.forEach((val, idx) => {
+      const anchor = anchors[idx % anchors.length];
+      const lorenz = lorenzContinuation[idx % lorenzContinuation.length];
+      const attnMod =
+        attention.outputStates.length > 0
+          ? attention.outputStates[idx % attention.outputStates.length][0]
+          : 1.0;
+      weights.push(
+        val * R_INFINITY * (anchor.x + anchor.y + anchor.z) + 0.001 * lorenz.x * attnMod,
+      );
+    });
+  } else {
+    attention.outputStates.forEach((state, idx) => {
+      const anchor = anchors[idx % anchors.length];
+      const lorenz = lorenzContinuation[idx % lorenzContinuation.length];
+      state.forEach((amp, dIdx) => {
+        weights.push(
+          amp * R_INFINITY * (anchor.x + anchor.y + anchor.z) +
+            0.001 * (dIdx % 2 === 0 ? lorenz.x : lorenz.y),
+        );
+      });
+    });
+  }
 
   const canonicalHash = quantumHash(buf, passkey);
   const integritySeal = `SEALED_NODES_${anchors.length}_LEN_${buf.length}_${canonicalHash.slice(0, 16)}`;
 
   return {
     anchors,
+    lorenzContinuation,
+    attention,
     integritySeal,
     canonicalHash,
     weights,
