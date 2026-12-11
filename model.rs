@@ -713,6 +713,169 @@ mod tokenizer {
     }
 }
 
+/// Reversible Riemann Space 4/5/6 File Projection & Quantum Hash Decoder
+pub mod spatial_codec {
+    use super::deterministic_math::fsqrt;
+    use super::manifold::{evaluate_space4, integrate_space5_lorenz, LorenzState};
+    use super::{quantum_hash, sha256, GAMMA, PASSKEY, TORUS_MAJOR_R, TORUS_MINOR_R};
+
+    const QUANT_SCALE: f64 = 16384.0;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct SpatialPoint {
+        pub index: usize,
+        pub x: f64,
+        pub y: f64,
+        pub z: f64,
+        pub i: f64,
+    }
+
+    fn derive_chunk_mask(start_hash: &str, passkey: &[u8], index: usize) -> (f64, [u8; 3], u8) {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(start_hash.as_bytes());
+        msg.push(b':');
+        msg.extend_from_slice(passkey);
+        msg.push(b':');
+        msg.extend_from_slice(index.to_string().as_bytes());
+        let d = sha256::digest(&msg);
+        let u32_val = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        let a_param = GAMMA[index % GAMMA.len()] + ((u32_val as f64) / 4294967295.0) * 120.0;
+        (a_param, [d[4], d[5], d[6]], d[7])
+    }
+
+    fn seed_lorenz(start_hash: &str) -> Vec<LorenzState> {
+        let mut msg = Vec::with_capacity(start_hash.len() + 5);
+        msg.extend_from_slice(start_hash.as_bytes());
+        msg.extend_from_slice(b":seed");
+        let d = sha256::digest(&msg);
+        let u32_val = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        let seed_a = GAMMA[0] + ((u32_val as f64) / 4294967295.0) * 80.0;
+        let seed_pt = evaluate_space4(seed_a);
+        integrate_space5_lorenz(seed_pt, 64)
+    }
+
+    fn base_coordinate(
+        start_hash: &str,
+        passkey: &[u8],
+        index: usize,
+        lorenz: &[LorenzState],
+    ) -> (f64, f64, f64, f64, [u8; 3], u8) {
+        let (a_param, key_bytes, parity_salt) = derive_chunk_mask(start_hash, passkey, index);
+        let s4 = evaluate_space4(a_param);
+        let s5 = lorenz[index % lorenz.len()];
+
+        let bx = 0.92 * s4.x + 0.08 * s5.x;
+        let by = 0.92 * s4.y + 0.08 * s5.y;
+        let bz = 0.92 * s4.z + 0.08 * s5.z;
+        let rho = fsqrt(bx * bx + by * by);
+        let scale_rho = if rho > 1e-12 {
+            (TORUS_MAJOR_R + 0.92 * (rho - TORUS_MAJOR_R)) / rho
+        } else {
+            1.0
+        };
+        (
+            bx * scale_rho,
+            by * scale_rho,
+            0.92 * bz,
+            a_param + 0.01 * s4.log_f,
+            key_bytes,
+            parity_salt,
+        )
+    }
+
+    pub fn encode_bytes(data: &[u8], passkey: &[u8]) -> (String, Vec<SpatialPoint>) {
+        let key = if passkey.is_empty() { PASSKEY } else { passkey };
+        let file_digest = sha256::digest(data);
+        let start_hash = quantum_hash::hash_bytes(&file_digest, key);
+        let lorenz = seed_lorenz(&start_hash);
+        let chunk_count = if data.is_empty() { 1 } else { (data.len() + 2) / 3 };
+        let mut points = Vec::with_capacity(chunk_count);
+
+        for index in 0..chunk_count {
+            let start = index * 3;
+            let end = (start + 3).min(data.len());
+            let chunk_len = end - start;
+            let b0 = if chunk_len > 0 { data[start] } else { 0 };
+            let b1 = if chunk_len > 1 { data[start + 1] } else { 0 };
+            let b2 = if chunk_len > 2 { data[start + 2] } else { 0 };
+
+            let (bx, by, bz, bi, key_bytes, parity_salt) =
+                base_coordinate(&start_hash, key, index, &lorenz);
+            let m0 = b0 ^ key_bytes[0];
+            let m1 = b1 ^ key_bytes[1];
+            let m2 = b2 ^ key_bytes[2];
+            let parity = m0 ^ m1 ^ m2 ^ parity_salt;
+
+            points.push(SpatialPoint {
+                index,
+                x: bx + (m0 as f64) / QUANT_SCALE,
+                y: by + (m1 as f64) / QUANT_SCALE,
+                z: bz + (m2 as f64) / QUANT_SCALE,
+                i: bi + (((chunk_len << 8) | (parity as usize)) as f64) / QUANT_SCALE,
+            });
+        }
+        (start_hash, points)
+    }
+
+    pub fn decode_points(
+        start_hash: &str,
+        points: &[SpatialPoint],
+        passkey: &[u8],
+    ) -> Result<(Vec<u8>, bool), &'static str> {
+        let key = if passkey.is_empty() { PASSKEY } else { passkey };
+        let lorenz = seed_lorenz(start_hash);
+        let mut out = Vec::with_capacity(points.len() * 3);
+
+        for (expected_idx, pt) in points.iter().enumerate() {
+            if pt.index != expected_idx {
+                return Err("Out-of-sequence point index.");
+            }
+            let (bx, by, bz, bi, key_bytes, parity_salt) =
+                base_coordinate(start_hash, key, pt.index, &lorenz);
+
+            let m0 = ((pt.x - bx) * QUANT_SCALE).round() as i64;
+            let m1 = ((pt.y - by) * QUANT_SCALE).round() as i64;
+            let m2 = ((pt.z - bz) * QUANT_SCALE).round() as i64;
+            let i_enc = ((pt.i - bi) * QUANT_SCALE).round() as i64;
+            let chunk_len = (i_enc >> 8) & 0x03;
+            let parity = (i_enc & 0xff) as u8;
+
+            if !(0..=255).contains(&m0)
+                || !(0..=255).contains(&m1)
+                || !(0..=255).contains(&m2)
+                || chunk_len > 3
+            {
+                return Err("Coordinate out of Space 6 lattice bounds.");
+            }
+
+            let expected_parity = (m0 as u8) ^ (m1 as u8) ^ (m2 as u8) ^ parity_salt;
+            if parity != expected_parity {
+                return Err("Point parity mismatch.");
+            }
+
+            if chunk_len >= 1 {
+                out.push((m0 as u8) ^ key_bytes[0]);
+            }
+            if chunk_len >= 2 {
+                out.push((m1 as u8) ^ key_bytes[1]);
+            }
+            if chunk_len >= 3 {
+                out.push((m2 as u8) ^ key_bytes[2]);
+            }
+        }
+
+        let out_digest = sha256::digest(&out);
+        let verified = quantum_hash::hash_bytes(&out_digest, key) == start_hash;
+        Ok((out, verified))
+    }
+
+    pub fn verify_space6(pt: &SpatialPoint) -> bool {
+        let rho = fsqrt(pt.x * pt.x + pt.y * pt.y);
+        let dev = fsqrt((rho - TORUS_MAJOR_R) * (rho - TORUS_MAJOR_R) + pt.z * pt.z);
+        dev <= TORUS_MINOR_R + 1e-9
+    }
+}
+
 pub struct QuantumTransformer {
     pub anchors: Vec<manifold::InstantiationPoint>,
     pub lorenz: Vec<manifold::LorenzState>,
@@ -775,5 +938,19 @@ fn main() {
             println!("Compiled Open Weights (Token Tensor): {:?}", model.weights);
         }
         Err(e) => eprintln!("Initialization aborted: {}", e),
+    }
+
+    let sample_file = b"SelfMaker Riemann Space 4/5/6 projection payload";
+    let (start_hash, points) = spatial_codec::encode_bytes(sample_file, PASSKEY);
+    let all_in_space6 = points.iter().all(spatial_codec::verify_space6);
+    if let Ok((decoded, verified)) = spatial_codec::decode_points(&start_hash, &points, PASSKEY) {
+        println!(
+            "Spatial Codec: start_hash={}, points={}, space6={}, verified={}, exact_match={}",
+            start_hash,
+            points.len(),
+            all_in_space6,
+            verified,
+            decoded == sample_file
+        );
     }
 }

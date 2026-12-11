@@ -5,14 +5,61 @@ import { createServer as createViteServer } from 'vite';
 import { DEFAULT_PASSKEY, GAMMA, quantumHashDetailed } from './src/core/quantumHasher.ts';
 import { fromRiemannZero, R_INFINITY, substantiate } from './src/core/quantumTransformer.ts';
 import { getZerosSlice, loadRiemannZeros } from './src/core/riemannZeros.ts';
+import {
+  decodeRiemannSpaceToFile,
+  encodeFileToRiemannSpace,
+  type CompactSpatialTuple,
+  type SpatialPoint,
+} from './src/core/spatialCodec.ts';
 import { compileTokensAndAttention } from './src/core/tokenizer.ts';
 
 const PORT = 3000;
 const HOST = '0.0.0.0';
 
+function detectFileKind(bytes: Buffer): { mime: string; isText: boolean } {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mime: 'image/jpeg', isText: false };
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return { mime: 'image/png', isText: false };
+  }
+  if (bytes.length >= 6 && bytes.subarray(0, 4).toString('ascii') === 'GIF8') {
+    return { mime: 'image/gif', isText: false };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mime: 'image/webp', isText: false };
+  }
+  if (bytes.length >= 4 && bytes.subarray(0, 4).toString('ascii') === '%PDF') {
+    return { mime: 'application/pdf', isText: false };
+  }
+  // Check if sample is valid printable UTF-8 text
+  const sample = bytes.subarray(0, Math.min(bytes.length, 4096));
+  let nonText = 0;
+  for (let idx = 0; idx < sample.length; idx++) {
+    const b = sample[idx];
+    if (b === 0 || (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d)) {
+      nonText++;
+    }
+  }
+  if (nonText === 0) {
+    return { mime: 'text/plain; charset=utf-8', isText: true };
+  }
+  return { mime: 'application/octet-stream', isText: false };
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '128mb' }));
 
   const allZeros = loadRiemannZeros();
 
@@ -147,6 +194,75 @@ async function startServer() {
       res.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Hashing failed';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/space/encode', (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const passkey =
+        typeof body.passkey === 'string' && body.passkey.length > 0
+          ? body.passkey
+          : DEFAULT_PASSKEY;
+
+      let fileBuf: Buffer;
+      if (typeof body.base64Data === 'string') {
+        fileBuf = Buffer.from(body.base64Data, 'base64');
+      } else if (typeof body.textData === 'string') {
+        fileBuf = Buffer.from(body.textData, 'utf8');
+      } else {
+        res.status(400).json({ error: 'Provide base64Data or textData to project into Riemann Space.' });
+        return;
+      }
+
+      const t0 = performance.now();
+      const projection = encodeFileToRiemannSpace(fileBuf, passkey);
+      const elapsedMs = Math.round(performance.now() - t0);
+      res.json({
+        filename: typeof body.filename === 'string' && body.filename.trim() ? body.filename.trim() : 'payload.bin',
+        elapsedMs,
+        ...projection,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Projection failed';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/space/decode', (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const startHash = typeof body.startHash === 'string' ? body.startHash : '';
+      const passkey =
+        typeof body.passkey === 'string' && body.passkey.length > 0
+          ? body.passkey
+          : DEFAULT_PASSKEY;
+      const points = Array.isArray(body.points)
+        ? (body.points as (SpatialPoint | CompactSpatialTuple)[])
+        : [];
+
+      const t0 = performance.now();
+      const decoded = decodeRiemannSpaceToFile(startHash, points, passkey);
+      const elapsedMs = Math.round(performance.now() - t0);
+      const { mime, isText } = detectFileKind(decoded.bytes);
+      const utf8Preview = isText ? decoded.bytes.subarray(0, 2048).toString('utf8') : '';
+      const hexPreview = Array.from(decoded.bytes.subarray(0, 32))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join(' ');
+      res.json({
+        byteLength: decoded.byteLength,
+        computedHash: decoded.computedHash,
+        verified: decoded.verified,
+        detectedMime: mime,
+        isText,
+        elapsedMs,
+        base64Data: decoded.bytes.toString('base64'),
+        utf8Preview,
+        hexPreview,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Decoding failed';
       res.status(400).json({ error: message });
     }
   });
