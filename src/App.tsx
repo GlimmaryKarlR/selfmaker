@@ -1,9 +1,10 @@
 import { useState, type ChangeEvent } from 'react';
+import modelRsSource from '../model.rs?raw';
 
 const GITHUB_REPO_URL = 'https://github.com/GlimmaryKarlR/selfmaker';
 const GITHUB_BUILD_DOWNLOAD_URL =
   'https://github.com/GlimmaryKarlR/selfmaker/archive/refs/heads/main.zip';
-const COMPILE_COMMAND = 'rustc --edition 2021 -O model.rs -o selfmaker && ./selfmaker';
+const COMPILE_COMMAND = 'cd ~/Downloads && rustc --edition 2021 -O model.rs -o selfmaker && ./selfmaker';
 
 interface SpatialPoint {
   index: number;
@@ -146,6 +147,28 @@ export default function App() {
     } catch {
       setCopied(false);
     }
+  }
+
+  async function handleDownloadModelRs() {
+    let source = modelRsSource;
+    try {
+      const res = await fetch('/api/download/model.rs');
+      if (res.ok) {
+        const text = await res.text();
+        if (text && !text.trimStart().startsWith('<')) {
+          source = text;
+        }
+      }
+    } catch {
+      // Fallback to bundled model.rs source
+    }
+    const blob = new Blob([source], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'model.rs';
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
   async function handleSourceFileUpload(e: ChangeEvent<HTMLInputElement>) {
@@ -777,10 +800,9 @@ export default function App() {
           </div>
 
           <div className="mt-6 flex flex-wrap items-center gap-3.5">
-            <a
-              href={GITHUB_BUILD_DOWNLOAD_URL}
-              target="_blank"
-              rel="noopener noreferrer"
+            <button
+              type="button"
+              onClick={handleDownloadModelRs}
               className="inline-flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg bg-cyan-400 px-5 py-2.5 text-sm font-semibold text-slate-950 shadow-md shadow-cyan-500/20 ring-1 ring-inset ring-white/30 transition-all hover:bg-cyan-300 active:translate-y-px focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
             >
               <svg
@@ -795,11 +817,12 @@ export default function App() {
               >
                 <path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M3 13.5h10" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
-              Download Build File (GitHub)
-            </a>
+              Download model.rs
+            </button>
             <a
-              href="/api/download/model.rs"
-              download="model.rs"
+              href={GITHUB_BUILD_DOWNLOAD_URL}
+              target="_blank"
+              rel="noopener noreferrer"
               className="inline-flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg border border-slate-600 bg-slate-800 px-5 py-2.5 text-sm font-semibold text-white shadow-sm ring-1 ring-inset ring-white/10 transition-all hover:border-slate-500 hover:bg-slate-700 active:translate-y-px focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-400"
             >
               <svg
@@ -814,7 +837,7 @@ export default function App() {
               >
                 <path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M3 13.5h10" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
-              Download model.rs
+              Download Build File (GitHub)
             </a>
           </div>
 
@@ -835,7 +858,9 @@ export default function App() {
             </button>
           </div>
           <p className="mt-2.5 text-xs text-slate-500">
-            Compiles directly with <span className="font-mono text-slate-400">rustc</span> — zero external crates required.
+            Click <span className="font-medium text-slate-400">Download model.rs</span> first (saves to{' '}
+            <span className="font-mono text-slate-400">~/Downloads</span>), then run the command above
+            with <span className="font-mono text-slate-400">rustc</span> — zero external crates required.
           </p>
         </section>
       </main>

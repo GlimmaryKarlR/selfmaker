@@ -72,9 +72,18 @@ async function startServer() {
     });
   });
 
-  const modelPath = path.resolve(process.cwd(), 'model.rs');
-  const readModelSource = () =>
-    fs.existsSync(modelPath) ? fs.readFileSync(modelPath, 'utf8') : '';
+  const candidateModelPaths = [
+    path.resolve(process.cwd(), 'model.rs'),
+    path.resolve(import.meta.dirname, 'model.rs'),
+  ];
+  const readModelSource = () => {
+    for (const candidate of candidateModelPaths) {
+      if (fs.existsSync(candidate)) {
+        return fs.readFileSync(candidate, 'utf8');
+      }
+    }
+    return '';
+  };
 
   app.get('/api/download/model.rs', (_req, res) => {
     const rustSource = readModelSource();
@@ -82,8 +91,9 @@ async function startServer() {
       res.status(404).send('model.rs not found');
       return;
     }
-    res.setHeader('Content-Type', 'text/x-rust; charset=utf-8');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="model.rs"');
+    res.setHeader('Cache-Control', 'no-store');
     res.send(rustSource);
   });
 
